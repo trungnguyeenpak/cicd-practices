@@ -1,0 +1,188 @@
+# ============================================================
+# CD Pipeline — Deploy lên AWS ECS
+#
+# Trigger:
+#   - Push vào main  → deploy lên Staging (auto)
+#   - Push tag v*.*.*→ deploy lên Production (manual approval)
+#
+# AWS Steps: dùng echo thay vì deploy thực tế
+# Để deploy thực tế, bỏ comment các lệnh aws cli
+# ============================================================
+name: CD — Deploy to AWS
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*.*.*']
+
+env:
+  AWS_REGION: ap-northeast-1
+  ECR_REPOSITORY: nextjs-cicd-demo
+  ECS_CLUSTER: app-cluster
+  ECS_SERVICE_STAGING: nextjs-demo-staging
+  ECS_SERVICE_PROD: nextjs-demo-prod
+  CONTAINER_NAME: nextjs-app
+
+jobs:
+  # ── Job 1: Build & Push Docker image to ECR ──────────────
+  build-and-push:
+    name: Build & Push to ECR
+    runs-on: ubuntu-latest
+    outputs:
+      image-uri: ${{ steps.set-image.outputs.image-uri }}
+
+    # Dùng OIDC để assume IAM Role — không cần lưu credentials dài hạn
+    permissions:
+      id-token: write # cần cho OIDC
+      contents: read
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # ── Authenticate với AWS qua OIDC ──────────────────────
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_OIDC_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # ── Login vào ECR ──────────────────────────────────────
+      - name: Login to Amazon ECR
+        id: login-ecr
+        # [DEMO MODE] echo thay vì login thực
+        run: |
+          echo "▶ [DEMO] aws ecr get-login-password --region $AWS_REGION | docker login ..."
+          echo "ECR_REGISTRY=123456789.dkr.ecr.$AWS_REGION.amazonaws.com" >> $GITHUB_OUTPUT
+
+      # ── Build Docker image ─────────────────────────────────
+      - name: Build Docker image
+        run: |
+          IMAGE_TAG=${{ github.sha }}
+          ECR_REGISTRY=${{ steps.login-ecr.outputs.ECR_REGISTRY }}
+          echo "▶ docker build -t $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG ."
+          echo "▶ docker build -t $ECR_REGISTRY/$ECR_REPOSITORY:latest ."
+
+      # ── Security scan image ────────────────────────────────
+      - name: Scan image for vulnerabilities (Trivy)
+        run: |
+          IMAGE_TAG=${{ github.sha }}
+          ECR_REGISTRY=${{ steps.login-ecr.outputs.ECR_REGISTRY }}
+          echo "▶ [DEMO] trivy image --exit-code 1 --severity HIGH,CRITICAL $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+          echo "✅ No critical vulnerabilities found (demo)"
+
+      # ── Push image lên ECR ─────────────────────────────────
+      - name: Push image to ECR
+        id: set-image
+        run: |
+          IMAGE_TAG=${{ github.sha }}
+          ECR_REGISTRY=${{ steps.login-ecr.outputs.ECR_REGISTRY }}
+          FULL_IMAGE="$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+          echo "▶ [DEMO] docker push $FULL_IMAGE"
+          echo "▶ [DEMO] docker push $ECR_REGISTRY/$ECR_REPOSITORY:latest"
+          echo "image-uri=$FULL_IMAGE" >> $GITHUB_OUTPUT
+          echo "✅ Image pushed: $FULL_IMAGE"
+
+  # ── Job 2: Deploy lên Staging ─────────────────────────────
+  deploy-staging:
+    name: Deploy to Staging
+    runs-on: ubuntu-latest
+    needs: build-and-push
+    environment: staging # GitHub Environment — có thể gắn protection rules
+
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_OIDC_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Update ECS task definition
+        run: |
+          IMAGE_URI="${{ needs.build-and-push.outputs.image-uri }}"
+          echo "▶ [DEMO] aws ecs describe-task-definition --task-definition $ECS_SERVICE_STAGING"
+          echo "▶ [DEMO] Updating container image to: $IMAGE_URI"
+          echo "▶ [DEMO] aws ecs register-task-definition --family $ECS_SERVICE_STAGING ..."
+          echo "✅ Task definition registered (demo)"
+
+      - name: Deploy to ECS Staging
+        run: |
+          echo "▶ [DEMO] aws ecs update-service \\"
+          echo "     --cluster $ECS_CLUSTER \\"
+          echo "     --service $ECS_SERVICE_STAGING \\"
+          echo "     --task-definition $ECS_SERVICE_STAGING:LATEST \\"
+          echo "     --force-new-deployment"
+          echo "✅ ECS service updated — rolling deployment started (demo)"
+
+      - name: Wait for deployment to stabilize
+        run: |
+          echo "▶ [DEMO] aws ecs wait services-stable \\"
+          echo "     --cluster $ECS_CLUSTER \\"
+          echo "     --services $ECS_SERVICE_STAGING"
+          echo "✅ Staging deployment stable (demo)"
+
+      - name: Run smoke test on Staging
+        run: |
+          STAGING_URL="https://staging.example.com"
+          echo "▶ [DEMO] curl -f $STAGING_URL/api/health"
+          echo "✅ Smoke test passed on $STAGING_URL (demo)"
+
+  # ── Job 3: Deploy lên Production (chỉ khi push tag) ──────
+  deploy-production:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    needs: [build-and-push, deploy-staging]
+    # Chỉ chạy khi push tag version
+    if: startsWith(github.ref, 'refs/tags/v')
+    environment: production # ← GitHub sẽ yêu cầu manual approval ở đây
+
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_OIDC_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Blue/Green deployment to ECS Production
+        run: |
+          IMAGE_URI="${{ needs.build-and-push.outputs.image-uri }}"
+          RELEASE_TAG="${{ github.ref_name }}"
+          echo "▶ [DEMO] Deploying $RELEASE_TAG to Production"
+          echo "▶ [DEMO] aws ecs update-service \\"
+          echo "     --cluster $ECS_CLUSTER \\"
+          echo "     --service $ECS_SERVICE_PROD \\"
+          echo "     --task-definition $ECS_SERVICE_PROD:LATEST \\"
+          echo "     --deployment-configuration maximumPercent=200,minimumHealthyPercent=100"
+          echo "✅ Production blue/green deployment initiated (demo)"
+
+      - name: Wait for production to stabilize
+        run: |
+          echo "▶ [DEMO] aws ecs wait services-stable \\"
+          echo "     --cluster $ECS_CLUSTER \\"
+          echo "     --services $ECS_SERVICE_PROD"
+          echo "✅ Production deployment stable (demo)"
+
+      - name: Notify Slack — Deployment success
+        if: success()
+        run: |
+          RELEASE_TAG="${{ github.ref_name }}"
+          echo "▶ [DEMO] curl -X POST $SLACK_WEBHOOK_URL \\"
+          echo "     -d '{\"text\": \"✅ Production deployed: $RELEASE_TAG\"}'"
+          echo "✅ Slack notified (demo)"
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+
+      - name: Notify Slack — Deployment failed
+        if: failure()
+        run: |
+          RELEASE_TAG="${{ github.ref_name }}"
+          echo "▶ [DEMO] Sending failure notification to Slack for $RELEASE_TAG"
+          echo "❌ Deployment failed — rollback may be needed"
